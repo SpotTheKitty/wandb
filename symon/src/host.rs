@@ -17,14 +17,13 @@ use sysinfo::{
     ProcessRefreshKind, ProcessesToUpdate, System,
 };
 
-use crate::metrics::{self, Readings, Sample, Scope};
+use crate::metrics::{self, Field, Key, Readings, Sample, Scope};
 use crate::monitors::Collector;
 use crate::wandb_internal::{
-    CpuInfo, DiskInfo, EnvironmentRecord, GetMetadataRequest, MemoryInfo, ProcessStats,
+    CpuCoreMetrics, CpuInfo, CpuMetrics, DiskInfo, DiskUsageMetrics, EnvironmentRecord,
+    GetMetadataRequest, HostMetrics, LoadMetrics, MemoryInfo, MemoryMetrics, ProcessMetrics,
+    ProcessStats, SdkMetrics, SwapMetrics, SystemMetricsRecord,
 };
-
-const MIB: f64 = 1024.0 * 1024.0;
-const GIB: f64 = MIB * 1024.0;
 
 /// The host collector and the state it keeps between sweeps.
 pub struct Host {
@@ -153,7 +152,7 @@ impl Host {
         let details = if host_details {
             host_details_metrics(system, swap)
         } else {
-            Vec::new()
+            HostMetrics::default()
         };
         let mut next_cgroups = HashMap::new();
         let mut next_cpu_stat = HashMap::new();
@@ -200,7 +199,13 @@ impl Host {
             disk_readings(scope, disks, &mut readings);
 
             if scope.host_details {
-                readings.metrics.extend(details.iter().cloned());
+                metrics::merge(
+                    &mut readings.record,
+                    &SystemMetricsRecord {
+                        host: Some(details.clone()),
+                        ..Default::default()
+                    },
+                );
             }
 
             sample.scoped.insert(scope.clone(), readings);
@@ -311,9 +316,18 @@ fn refresh(
     networks.refresh(true);
 }
 
-/// Reports `memory_percent` and `proc.memory.availableMB` against the cgroup's
+fn host_memory(readings: &mut Readings) -> &mut MemoryMetrics {
+    readings
+        .record
+        .host
+        .get_or_insert_with(HostMetrics::default)
+        .memory
+        .get_or_insert_with(MemoryMetrics::default)
+}
+
+/// Reports the used and available memory against the cgroup's
 /// memory limit when it has one, else against the host, and returns the
-/// denominator for `proc.memory.percent`.
+/// denominator for the process memory percent.
 fn memory_readings(
     cgroup: Option<&Cgroup>,
     total: u64,
@@ -327,19 +341,17 @@ fn memory_readings(
     });
     match cgroup_memory {
         Some((current, limit)) => {
-            readings.metric("memory_percent", current as f64 / limit as f64 * 100.0);
-            readings.metric(
-                "proc.memory.availableMB",
-                limit.saturating_sub(current) as f64 / MIB,
-            );
+            *host_memory(readings) = MemoryMetrics {
+                used_percent: Some(current as f64 / limit as f64 * 100.0),
+                available_bytes: Some(limit.saturating_sub(current)),
+            };
             limit
         }
         None => {
-            readings.metric(
-                "memory_percent",
-                total.saturating_sub(available) as f64 / total as f64 * 100.0,
-            );
-            readings.metric("proc.memory.availableMB", available as f64 / MIB);
+            *host_memory(readings) = MemoryMetrics {
+                used_percent: Some(total.saturating_sub(available) as f64 / total as f64 * 100.0),
+                available_bytes: Some(available),
+            };
             total
         }
     }
@@ -364,7 +376,7 @@ fn cgroup_readings(
                 && throttled >= last_throttled
             {
                 readings.average(
-                    "proc.cpu.throttledPercent",
+                    Field::ProcessCgroupCpuThrottled,
                     (throttled - last_throttled) as f64 / (periods - last_periods) as f64 * 100.0,
                 );
             }
@@ -374,7 +386,7 @@ fn cgroup_readings(
     if let Some(kills) = read_key_values(&cgroup.dir.join("memory.events"))
         .and_then(|values| values.get("oom_kill").copied())
     {
-        readings.counter("proc.memory.oomKills", kills as f64);
+        readings.counter(Field::ProcessCgroupOomKills, kills as f64);
     }
 }
 
@@ -405,16 +417,17 @@ fn process_readings(
             .entry(tree.clone())
             .or_insert_with(|| read_tree(system, &tree.pids(children)));
         if reading.root {
-            readings.metric("proc.memory.rssMB", reading.rss as f64 / MIB);
-            readings.metric(
-                "proc.memory.percent",
-                reading.rss as f64 / denominator as f64 * 100.0,
-            );
+            let process = readings
+                .record
+                .process
+                .get_or_insert_with(ProcessMetrics::default);
+            process.rss_bytes = Some(reading.rss);
+            process.memory_percent = Some(reading.rss as f64 / denominator as f64 * 100.0);
             if reading.threads > 0 {
-                readings.metric("proc.cpu.threads", reading.threads as f64);
+                process.threads = Some(reading.threads as u32);
             }
             if seen.contains(&tree) {
-                readings.average("cpu", normalized(reading.cpu));
+                readings.average(Field::ProcessCpu, normalized(reading.cpu));
             }
         } else {
             skip("process");
@@ -426,9 +439,13 @@ fn process_readings(
         let reading = trees
             .entry(tree.clone())
             .or_insert_with(|| read_tree(system, &tree.pids(children)));
-        readings.metric("wandb.memory.rssMB", reading.rss as f64 / MIB);
+        readings
+            .record
+            .sdk
+            .get_or_insert_with(SdkMetrics::default)
+            .rss_bytes = Some(reading.rss);
         if seen.contains(&tree) {
-            readings.average("wandb.cpu", normalized(reading.cpu));
+            readings.average(Field::SdkCpu, normalized(reading.cpu));
         }
     }
 }
@@ -440,8 +457,16 @@ fn disk_readings(scope: &Scope, disks: &Disks, readings: &mut Readings) {
     for path in &scope.disk_paths {
         match usage(disks, path) {
             Some(usage) => {
-                readings.metric(format!("disk.{path}.usagePercent"), usage.used_percent());
-                readings.metric(format!("disk.{path}.usageGB"), usage.used as f64 / GIB);
+                readings
+                    .record
+                    .host
+                    .get_or_insert_with(HostMetrics::default)
+                    .disk_usage
+                    .push(DiskUsageMetrics {
+                        path: path.clone(),
+                        used_percent: Some(usage.used_percent()),
+                        used_bytes: Some(usage.used),
+                    });
             }
             None => skip("disk usage"),
         }
@@ -469,8 +494,8 @@ fn disk_readings(scope: &Scope, disks: &Disks, readings: &mut Readings) {
         }
     }
     for (device, (read, written)) in devices {
-        readings.counter(format!("disk.{device}.in"), read as f64 / MIB);
-        readings.counter(format!("disk.{device}.out"), written as f64 / MIB);
+        readings.counter(Field::DiskRead(device.clone()), read as f64);
+        readings.counter(Field::DiskWrite(device), written as f64);
     }
 }
 
@@ -479,21 +504,44 @@ fn disk_readings(scope: &Scope, disks: &Disks, readings: &mut Readings) {
 /// The host-wide readings wandb leet symon shows: the use of every core
 /// since the previous sweep, the load averages, uptime, swap when `swap`
 /// and, on Linux, the CPU temperature.
-fn host_details_metrics(system: &System, swap: bool) -> Vec<(String, f64)> {
-    let mut details: Vec<(String, f64)> = system
+fn host_details_metrics(system: &System, swap: bool) -> HostMetrics {
+    #[cfg(target_os = "linux")]
+    let temperature_c = {
+        let components = sysinfo::Components::new_with_refreshed_list();
+        let sensors = components
+            .list()
+            .iter()
+            .filter_map(|component| Some((component.label(), component.temperature()?)));
+        cpu_temperature(sensors).or_else(thermal_zone_temperature)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let temperature_c = None;
+    let cores = system
         .cpus()
         .iter()
         .enumerate()
-        .map(|(i, cpu)| (format!("cpu.{i}.cpu_percent"), f64::from(cpu.cpu_usage())))
+        .map(|(i, cpu)| CpuCoreMetrics {
+            index: i as u32,
+            utilization_percent: Some(f64::from(cpu.cpu_usage())),
+        })
         .collect();
+    let mut details = HostMetrics {
+        cpu: Some(CpuMetrics {
+            cores,
+            temperature_c,
+        }),
+        uptime_s: Some(System::uptime() as f64),
+        ..Default::default()
+    };
     // sysinfo has no load average on Windows.
     if !cfg!(target_os = "windows") {
         let load = System::load_average();
-        details.push(("system.load1".into(), load.one));
-        details.push(("system.load5".into(), load.five));
-        details.push(("system.load15".into(), load.fifteen));
+        details.load = Some(LoadMetrics {
+            one_minute: Some(load.one),
+            five_minutes: Some(load.five),
+            fifteen_minutes: Some(load.fifteen),
+        });
     }
-    details.push(("system.uptime".into(), System::uptime() as f64));
     if swap {
         let (used, total) = (system.used_swap(), system.total_swap());
         let percent = if total > 0 {
@@ -501,19 +549,10 @@ fn host_details_metrics(system: &System, swap: bool) -> Vec<(String, f64)> {
         } else {
             0.0
         };
-        details.push(("swap.used".into(), used as f64));
-        details.push(("swap.used_percent".into(), percent));
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let components = sysinfo::Components::new_with_refreshed_list();
-        let sensors = components
-            .list()
-            .iter()
-            .filter_map(|component| Some((component.label(), component.temperature()?)));
-        if let Some(temp) = cpu_temperature(sensors).or_else(thermal_zone_temperature) {
-            details.push(("cpu.avg_temp".into(), temp));
-        }
+        details.swap = Some(SwapMetrics {
+            used_bytes: Some(used),
+            used_percent: Some(percent),
+        });
     }
     details
 }
@@ -824,7 +863,7 @@ fn read_key_values(path: &Path) -> Option<HashMap<String, u64>> {
 
 /// Bytes sent and received over the interfaces that are not loopback and
 /// not enslaved to a bond, bridge or team master, which reports them.
-fn network_counters(networks: &Networks) -> Vec<(String, f64)> {
+fn network_counters(networks: &Networks) -> Vec<(Key, f64)> {
     let (mut sent, mut recv) = (0u64, 0u64);
     for (name, data) in networks.list() {
         if name.starts_with("lo")
@@ -839,11 +878,11 @@ fn network_counters(networks: &Networks) -> Vec<(String, f64)> {
         recv += data.total_received();
     }
     let mut counters = vec![
-        ("network.sent".to_string(), sent as f64),
-        ("network.recv".to_string(), recv as f64),
+        (Field::NetworkSent.into(), sent as f64),
+        (Field::NetworkRecv.into(), recv as f64),
     ];
     if let Some(retransmits) = tcp_retransmits() {
-        counters.push(("network.tcpRetransmits".to_string(), retransmits as f64));
+        counters.push((Field::NetworkTcpRetransmits.into(), retransmits as f64));
     }
     counters
 }
@@ -1000,14 +1039,6 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn value(readings: &Readings, key: &str) -> Option<f64> {
-        [&readings.metrics, &readings.averages, &readings.counters]
-            .into_iter()
-            .flatten()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| *v)
-    }
-
     #[test]
     fn cgroup_limits_come_from_the_leaf_cgroup() {
         let dir = tempfile::tempdir().unwrap();
@@ -1070,17 +1101,24 @@ mod tests {
             host_details: true,
             ..Default::default()
         };
+        let cpu = Key::Field(Field::ProcessCpu);
         let first = host.sweep(std::slice::from_ref(&scope));
         let readings = &first.scoped[&scope];
-        assert!(value(readings, "proc.memory.rssMB").unwrap() > 0.0);
-        let percent = value(readings, "memory_percent").unwrap();
+        assert!(readings.record.process.as_ref().unwrap().rss_bytes.unwrap() > 0);
+        let host_metrics = readings.record.host.as_ref().unwrap();
+        let percent = host_metrics.memory.as_ref().unwrap().used_percent.unwrap();
         assert!(percent > 0.0 && percent <= 100.0);
-        assert_eq!(value(readings, "cpu"), None);
+        assert!(!host_metrics.cpu.as_ref().unwrap().cores.is_empty());
+        assert!(!readings.averages.iter().any(|(key, _)| *key == cpu));
 
         std::thread::sleep(Duration::from_millis(300));
         let second = host.sweep(std::slice::from_ref(&scope));
-        assert!(value(&second.scoped[&scope], "cpu").is_some());
-        assert!(value(&second.scoped[&scope], "cpu.0.cpu_percent").is_some());
+        assert!(
+            second.scoped[&scope]
+                .averages
+                .iter()
+                .any(|(key, _)| *key == cpu)
+        );
         assert!(!second.processes.is_empty());
     }
 }
