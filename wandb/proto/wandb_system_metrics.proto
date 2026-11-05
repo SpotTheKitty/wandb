@@ -1,0 +1,884 @@
+syntax = "proto3";
+
+// Typed system metrics.
+//
+// wandb-symon fills a SystemMetricsRecord for each subscriber, and wandb-core
+// adds the writer and stores it in the transaction log as
+// Record.system_metrics when the x_stats_typed setting is on. The sender
+// uploads the record to servers with ServerFeature.TYPED_SYSTEM_METRICS and
+// renders it as the legacy StatsRecord for other servers.
+//
+// The MetricInfo option on each measured field is the only catalog of system
+// metrics: their units and titles, and the legacy key strings the renderer
+// produces, so nothing has to parse a key.
+
+package wandb_internal;
+
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/timestamp.proto";
+import "wandb/proto/wandb_base.proto";
+
+option go_package = "core/pkg/service_go_proto";
+
+// =============================================================================
+// Schema annotations
+// =============================================================================
+
+message MetricInfo {
+  enum Kind {
+    GAUGE = 0;
+    // Grows monotonically, such as bytes sent since the writer started.
+    COUNTER = 1;
+  }
+
+  // UCUM unit of the field: "%", "By", "By/s", "W", "Cel", "MHz", "s", "J", "1".
+  string unit = 1;
+  // Title without the unit, for example "GPU Temperature".
+  string display = 2;
+  Kind kind = 3;
+
+  // Legacy key templates, without the "system." prefix. More than one when
+  // the legacy key depends on the accelerator type or the source. A field
+  // with no matching template has no legacy key.
+  //
+  // Placeholders are the identity fields of the enclosing messages: {index},
+  // {path}, {device}, {label}, {source}, {name}, {series}.
+  repeated LegacyKey legacy = 4;
+
+  // The legacy renderer repeats the field under gpu.process.{index}.* when
+  // the accelerator's binding is PROCESS.
+  bool legacy_process_copy = 5;
+
+  // Chart range hints.
+  optional double range_min = 6;
+  optional double range_max = 7;
+}
+
+message LegacyKey {
+  // Unset matches any accelerator type.
+  AcceleratorType accelerator_type = 1;
+  // Unset matches any source.
+  string source = 2;
+  string template = 3;
+  // Unit of the legacy value when it differs from MetricInfo.unit, for
+  // example "MiBy" for proc.memory.rssMB. The renderer converts.
+  string unit = 4;
+}
+
+// Not in the protobuf global extension registry; 50000 to 99999 is for
+// in-house use, and this number is not used elsewhere in the SDK.
+extend google.protobuf.FieldOptions {
+  MetricInfo metric = 58153;
+}
+
+// =============================================================================
+// The record
+// =============================================================================
+
+// One system metrics sample for one writer of a run.
+//
+// A field that was not measured is absent, never zero.
+message SystemMetricsRecord {
+  google.protobuf.Timestamp timestamp = 1;
+
+  // The subscriber's sampling interval.
+  uint32 interval_ms = 2;
+
+  // Samples dropped before this one because the subscriber did not read
+  // them. Each one is a gap of interval_ms.
+  uint32 dropped_samples = 3;
+
+  // Who wrote the sample. Set by wandb-core.
+  WriterInfo writer = 4;
+
+  HostMetrics host = 5;
+  // The monitored process tree (x_stats_pid).
+  ProcessMetrics process = 6;
+  // W&B's own processes (x_stats_self_usage).
+  SdkMetrics sdk = 7;
+  repeated AcceleratorMetrics accelerators = 8;
+  TpuRuntimeMetrics tpu_runtime = 9;
+  TrainiumHostMetrics trainium_host = 10;
+  repeated GenericMetric generic = 11;
+
+  _RecordInfo _info = 200;
+}
+
+// The process that wrote a sample, and where it ran.
+message WriterInfo {
+  // The writer's client ID, a UUIDv7.
+  string id = 1;
+  // The x_label setting. Legacy: "/l:<label>" at the end of every key.
+  string label = 2;
+  string hostname = 3;
+
+  // From the launcher's environment (RANK, LOCAL_RANK, GROUP_RANK or
+  // NODE_RANK, WORLD_SIZE), when set.
+  optional int32 rank = 4;
+  optional int32 local_rank = 5;
+  optional int32 node_rank = 6;
+  optional int32 world_size = 7;
+
+  // The scheduler's job, such as "slurm:48213.0" or "k8s:<namespace>/<pod>".
+  string scheduler_job = 8;
+}
+
+// Why an accelerator is in a writer's sample.
+enum Binding {
+  BINDING_UNSPECIFIED = 0;
+  // The device is on the host and nothing more is known.
+  VISIBLE = 1;
+  // The job's device list (CUDA_VISIBLE_DEVICES and similar) names it.
+  VISIBLE_DEVICES = 2;
+  // The monitored process tree has the device in use.
+  PROCESS = 3;
+  // The job's cgroup or pod assignment names it.
+  SCHEDULER = 4;
+}
+
+enum AcceleratorType {
+  ACCELERATOR_UNSPECIFIED = 0;
+  NVIDIA_GPU = 1;
+  AMD_GPU = 2;
+  APPLE_GPU = 3;
+  APPLE_ANE = 4;
+  GOOGLE_TPU = 5;
+  // One entry per NeuronCore.
+  AWS_TRAINIUM = 6;
+}
+
+// =============================================================================
+// Host
+// =============================================================================
+
+message HostMetrics {
+  MemoryMetrics memory = 1;
+  SwapMetrics swap = 2;
+  CpuMetrics cpu = 3;
+  repeated DiskUsageMetrics disk_usage = 4;
+  repeated DiskIoMetrics disk_io = 5;
+  NetworkMetrics network = 6;
+  // Apple Silicon only.
+  AppleHostMetrics apple = 7;
+  // Reported only to subscribers that ask for host details (wandb leet symon).
+  LoadMetrics load = 8;
+  optional double uptime_s = 9 [(metric) = {
+    unit: "s",
+    display: "Uptime",
+    legacy: [ { template: "system.uptime" } ]
+  }];
+}
+
+message MemoryMetrics {
+  // Used memory: the cgroup's usage over its limit when the process is
+  // limited, else the host's.
+  optional double used_percent = 1 [(metric) = {
+    unit: "%",
+    display: "System Memory Utilization",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "memory_percent" } ]
+  }];
+  // Memory available to the process: the cgroup's headroom when limited,
+  // else the host's.
+  optional uint64 available_bytes = 2 [(metric) = {
+    unit: "By",
+    display: "Memory Available",
+    legacy: [ { template: "proc.memory.availableMB", unit: "MiBy" } ]
+  }];
+}
+
+message SwapMetrics {
+  optional uint64 used_bytes = 1 [(metric) = {
+    unit: "By",
+    display: "Swap Used",
+    legacy: [ { template: "swap.used" } ]
+  }];
+  optional double used_percent = 2 [(metric) = {
+    unit: "%",
+    display: "Swap Used",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "swap.used_percent" } ]
+  }];
+}
+
+message CpuMetrics {
+  // Per logical core. Host details only.
+  repeated CpuCoreMetrics cores = 1;
+  optional double temperature_c = 2 [(metric) = {
+    unit: "Cel",
+    display: "CPU Temperature",
+    legacy: [ { template: "cpu.avg_temp" } ]
+  }];
+}
+
+message CpuCoreMetrics {
+  uint32 index = 1;
+  optional double utilization_percent = 2 [(metric) = {
+    unit: "%",
+    display: "CPU Core Utilization",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "cpu.{index}.cpu_percent" } ]
+  }];
+}
+
+message LoadMetrics {
+  optional double one_minute = 1 [(metric) = {
+    unit: "1",
+    display: "Load Average (1 min)",
+    legacy: [ { template: "system.load1" } ]
+  }];
+  optional double five_minutes = 2 [(metric) = {
+    unit: "1",
+    display: "Load Average (5 min)",
+    legacy: [ { template: "system.load5" } ]
+  }];
+  optional double fifteen_minutes = 3 [(metric) = {
+    unit: "1",
+    display: "Load Average (15 min)",
+    legacy: [ { template: "system.load15" } ]
+  }];
+}
+
+// One entry per path in x_stats_disk_paths.
+message DiskUsageMetrics {
+  string path = 1;
+  optional double used_percent = 2 [(metric) = {
+    unit: "%",
+    display: "Disk Utilization",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "disk.{path}.usagePercent" } ]
+  }];
+  optional uint64 used_bytes = 3 [(metric) = {
+    unit: "By",
+    display: "Disk Used",
+    legacy: [ { template: "disk.{path}.usageGB", unit: "GiBy" } ]
+  }];
+}
+
+// One entry per block device behind the disk paths, since the subscriber's
+// first sample.
+message DiskIoMetrics {
+  string device = 1;
+  optional uint64 read_bytes = 2 [(metric) = {
+    unit: "By",
+    display: "Disk Read",
+    kind: COUNTER,
+    legacy: [ { template: "disk.{device}.in", unit: "MiBy" } ]
+  }];
+  optional uint64 write_bytes = 3 [(metric) = {
+    unit: "By",
+    display: "Disk Write",
+    kind: COUNTER,
+    legacy: [ { template: "disk.{device}.out", unit: "MiBy" } ]
+  }];
+}
+
+// All interfaces but loopback and bond members, since the subscriber's first
+// sample.
+message NetworkMetrics {
+  optional uint64 sent_bytes = 1 [(metric) = {
+    unit: "By",
+    display: "Network Sent",
+    kind: COUNTER,
+    legacy: [ { template: "network.sent" } ]
+  }];
+  optional uint64 recv_bytes = 2 [(metric) = {
+    unit: "By",
+    display: "Network Received",
+    kind: COUNTER,
+    legacy: [ { template: "network.recv" } ]
+  }];
+  optional uint64 tcp_retransmits = 3 [(metric) = {
+    unit: "1",
+    display: "TCP Retransmits",
+    kind: COUNTER,
+    legacy: [ { template: "network.tcpRetransmits" } ]
+  }];
+}
+
+message AppleHostMetrics {
+  optional uint64 memory_used_bytes = 1 [(metric) = {
+    unit: "By",
+    display: "RAM Used",
+    legacy: [ { template: "memory.used" } ]
+  }];
+  optional double memory_used_percent = 2 [(metric) = {
+    unit: "%",
+    display: "RAM Used",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "memory.used_percent" } ]
+  }];
+  optional double ecpu_utilization_percent = 3 [(metric) = {
+    unit: "%",
+    display: "Efficiency Cores Utilization",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "cpu.ecpu_percent" } ]
+  }];
+  optional double ecpu_frequency_mhz = 4 [(metric) = {
+    unit: "MHz",
+    display: "Efficiency Cores Frequency",
+    legacy: [ { template: "cpu.ecpu_freq" } ]
+  }];
+  optional double pcpu_utilization_percent = 5 [(metric) = {
+    unit: "%",
+    display: "Performance Cores Utilization",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "cpu.pcpu_percent" } ]
+  }];
+  optional double pcpu_frequency_mhz = 6 [(metric) = {
+    unit: "MHz",
+    display: "Performance Cores Frequency",
+    legacy: [ { template: "cpu.pcpu_freq" } ]
+  }];
+  optional double cpu_power_w = 7 [(metric) = {
+    unit: "W",
+    display: "CPU Power",
+    legacy: [ { template: "cpu.powerWatts" } ]
+  }];
+  optional double system_power_w = 8 [(metric) = {
+    unit: "W",
+    display: "System Power",
+    legacy: [ { template: "system.powerWatts" } ]
+  }];
+}
+
+// =============================================================================
+// Processes
+// =============================================================================
+
+message ProcessMetrics {
+  // CPU use of the tree over the CPU capacity: the cgroup's CPU limit when
+  // set, else the physical core count.
+  optional double cpu_percent = 1 [(metric) = {
+    unit: "%",
+    display: "Process CPU Utilization",
+    legacy: [ { template: "cpu" } ]
+  }];
+  optional uint64 rss_bytes = 2 [(metric) = {
+    unit: "By",
+    display: "Process Memory In Use",
+    legacy: [ { template: "proc.memory.rssMB", unit: "MiBy" } ]
+  }];
+  // RSS over the cgroup's memory limit, else over the host's memory.
+  optional double memory_percent = 3 [(metric) = {
+    unit: "%",
+    display: "Process Memory In Use",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "proc.memory.percent" } ]
+  }];
+  optional uint32 threads = 4 [(metric) = {
+    unit: "1",
+    display: "Process Threads",
+    legacy: [ { template: "proc.cpu.threads" } ]
+  }];
+  // Share of the cgroup's CPU periods that were throttled.
+  optional double cgroup_cpu_throttled_percent = 5 [(metric) = {
+    unit: "%",
+    display: "CPU Throttled",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "proc.cpu.throttledPercent" } ]
+  }];
+  // OOM kills in the cgroup since the subscriber's first sample.
+  optional uint64 cgroup_oom_kills = 6 [(metric) = {
+    unit: "1",
+    display: "OOM Kills",
+    kind: COUNTER,
+    legacy: [ { template: "proc.memory.oomKills" } ]
+  }];
+}
+
+message SdkMetrics {
+  optional double cpu_percent = 1 [(metric) = {
+    unit: "%",
+    display: "W&B CPU Utilization",
+    legacy: [ { template: "wandb.cpu" } ]
+  }];
+  optional uint64 rss_bytes = 2 [(metric) = {
+    unit: "By",
+    display: "W&B Memory In Use",
+    legacy: [ { template: "wandb.memory.rssMB", unit: "MiBy" } ]
+  }];
+}
+
+// =============================================================================
+// Accelerators
+// =============================================================================
+
+message AcceleratorMetrics {
+  AcceleratorType type = 1;
+  // Device index as the collector numbers it: NVML, DCGM or ROCm SMI index,
+  // TPU device, NeuronCore.
+  uint32 index = 2;
+  // Stable device ID when the vendor has one, such as the NVML UUID.
+  string uuid = 3;
+  // The device's host when the sample comes from another machine, as with
+  // DCGM exporter queries. Legacy: "/l:<host>" after the device's keys.
+  string host = 4;
+  // The collector: "nvml", "dcgm", "dcgm-exporter", "rocm-smi", "ioreport",
+  // "libtpu", "neuron-monitor".
+  string source = 5;
+  Binding binding = 6;
+  // PCI bus ID as NVML formats it, such as "00000000:1B:00.0".
+  string pci_bus_id = 7;
+  // Product name, such as "NVIDIA H100 80GB HBM3".
+  string model = 8;
+
+  // Fraction of time the compute units were busy, as each vendor defines it.
+  optional double utilization_percent = 20 [(metric) = {
+    unit: "%",
+    display: "Utilization",
+    range_min: 0,
+    range_max: 100,
+    legacy_process_copy: true,
+    legacy: [
+      { accelerator_type: NVIDIA_GPU, template: "gpu.{index}.gpu" },
+      { accelerator_type: AMD_GPU, template: "gpu.{index}.gpu" },
+      { accelerator_type: APPLE_GPU, template: "gpu.{index}.gpu" },
+      { accelerator_type: GOOGLE_TPU, template: "tpu.{index}.tensorcoreUtilization" },
+      { accelerator_type: AWS_TRAINIUM, template: "trn.{index}.neuroncore_utilization" }
+    ]
+  }];
+  // Fraction of time the memory controller was busy.
+  optional double memory_activity_percent = 21 [(metric) = {
+    unit: "%",
+    display: "Memory Controller Activity",
+    range_min: 0,
+    range_max: 100,
+    legacy_process_copy: true,
+    legacy: [
+      { accelerator_type: NVIDIA_GPU, template: "gpu.{index}.memory" },
+      { accelerator_type: AMD_GPU, template: "gpu.{index}.memoryReadWriteActivity" }
+    ]
+  }];
+  optional double memory_used_percent = 22 [(metric) = {
+    unit: "%",
+    display: "Memory Used",
+    range_min: 0,
+    range_max: 100,
+    legacy_process_copy: true,
+    legacy: [
+      { accelerator_type: NVIDIA_GPU, template: "gpu.{index}.memoryAllocated" },
+      { accelerator_type: AMD_GPU, template: "gpu.{index}.memoryAllocated" },
+      { accelerator_type: GOOGLE_TPU, template: "tpu.{index}.hbmMemoryUsage" }
+    ]
+  }];
+  optional uint64 memory_used_bytes = 23 [(metric) = {
+    unit: "By",
+    display: "Memory Used",
+    legacy_process_copy: true,
+    legacy: [
+      { accelerator_type: NVIDIA_GPU, template: "gpu.{index}.memoryAllocatedBytes" },
+      { accelerator_type: NVIDIA_GPU, source: "dcgm-exporter", template: "gpu.{index}.memoryUsed", unit: "MiBy" },
+      { accelerator_type: GOOGLE_TPU, template: "tpu.{index}.hbmCapacityUsage" }
+    ]
+  }];
+  optional uint64 memory_total_bytes = 24 [(metric) = {
+    unit: "By",
+    display: "Memory Total",
+    legacy: [
+      { accelerator_type: NVIDIA_GPU, source: "dcgm-exporter", template: "gpu.{index}.memoryTotal", unit: "MiBy" },
+      { accelerator_type: GOOGLE_TPU, template: "tpu.{index}.hbmCapacityTotal" }
+    ]
+  }];
+  optional double temperature_c = 25 [(metric) = {
+    unit: "Cel",
+    display: "Temperature",
+    legacy_process_copy: true,
+    legacy: [
+      { accelerator_type: NVIDIA_GPU, template: "gpu.{index}.temp" },
+      { accelerator_type: AMD_GPU, template: "gpu.{index}.temp" },
+      { accelerator_type: APPLE_GPU, template: "gpu.{index}.temp" }
+    ]
+  }];
+  optional double power_w = 26 [(metric) = {
+    unit: "W",
+    display: "Power",
+    legacy_process_copy: true,
+    legacy: [
+      { accelerator_type: NVIDIA_GPU, template: "gpu.{index}.powerWatts" },
+      { accelerator_type: AMD_GPU, template: "gpu.{index}.powerWatts" },
+      { accelerator_type: APPLE_GPU, template: "gpu.{index}.powerWatts" },
+      { accelerator_type: APPLE_ANE, template: "ane.power" }
+    ]
+  }];
+  // Power over the enforced limit.
+  optional double power_percent = 27 [(metric) = {
+    unit: "%",
+    display: "Power",
+    range_min: 0,
+    range_max: 100,
+    legacy_process_copy: true,
+    legacy: [
+      { accelerator_type: NVIDIA_GPU, template: "gpu.{index}.powerPercent" },
+      { accelerator_type: AMD_GPU, template: "gpu.{index}.powerPercent" }
+    ]
+  }];
+  optional double power_limit_w = 28 [(metric) = {
+    unit: "W",
+    display: "Enforced Power Limit",
+    legacy_process_copy: true,
+    legacy: [ { accelerator_type: NVIDIA_GPU, template: "gpu.{index}.enforcedPowerLimitWatts" } ]
+  }];
+  // Core clock.
+  optional double clock_mhz = 29 [(metric) = {
+    unit: "MHz",
+    display: "Clock",
+    legacy: [ { accelerator_type: APPLE_GPU, template: "gpu.{index}.freq" } ]
+  }];
+  optional double fan_speed_percent = 30 [(metric) = {
+    unit: "%",
+    display: "Fan Speed",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { accelerator_type: NVIDIA_GPU, template: "gpu.{index}.fanSpeed" } ]
+  }];
+  // Energy since the driver loaded.
+  optional double energy_j = 31 [(metric) = {
+    unit: "J",
+    display: "Energy",
+    kind: COUNTER,
+    legacy: [
+      { accelerator_type: NVIDIA_GPU, template: "gpu.{index}.energyJoules" },
+      { accelerator_type: NVIDIA_GPU, source: "dcgm-exporter", template: "gpu.{index}.totalEnergyConsumption", unit: "mJ" },
+      { accelerator_type: AMD_GPU, template: "gpu.{index}.energyJoules" }
+    ]
+  }];
+
+  oneof vendor {
+    NvidiaMetrics nvidia = 40;
+    AmdMetrics amd = 41;
+    TpuMetrics tpu = 42;
+    TrainiumMetrics trainium = 43;
+  }
+}
+
+// NVML and GPM, DCGM profiling, and DCGM exporter queries. GPM and the
+// DCGM_FI_PROF fields need Hopper or newer.
+message NvidiaMetrics {
+  optional double sm_clock_mhz = 1 [(metric) = {
+    unit: "MHz",
+    display: "SM Clock",
+    legacy: [ { template: "gpu.{index}.smClock" } ]
+  }];
+  optional double memory_clock_mhz = 2 [(metric) = {
+    unit: "MHz",
+    display: "Memory Clock",
+    legacy: [ { template: "gpu.{index}.memoryClock" } ]
+  }];
+  optional uint64 corrected_memory_errors = 3 [(metric) = {
+    unit: "1",
+    display: "Corrected Memory Errors",
+    legacy: [ { template: "gpu.{index}.correctedMemoryErrors" } ]
+  }];
+  optional uint64 uncorrected_memory_errors = 4 [(metric) = {
+    unit: "1",
+    display: "Uncorrected Memory Errors",
+    legacy: [ { template: "gpu.{index}.uncorrectedMemoryErrors" } ]
+  }];
+
+  optional double pcie_tx_bytes_per_s = 10 [(metric) = {
+    unit: "By/s",
+    display: "PCIe Transmit",
+    legacy: [ { template: "gpu.{index}.pcieTxBytes" } ]
+  }];
+  optional double pcie_rx_bytes_per_s = 11 [(metric) = {
+    unit: "By/s",
+    display: "PCIe Receive",
+    legacy: [ { template: "gpu.{index}.pcieRxBytes" } ]
+  }];
+  optional double nvlink_tx_bytes_per_s = 12 [(metric) = {
+    unit: "By/s",
+    display: "NVLink Transmit",
+    legacy: [ { template: "gpu.{index}.nvlinkTxBytes" } ]
+  }];
+  optional double nvlink_rx_bytes_per_s = 13 [(metric) = {
+    unit: "By/s",
+    display: "NVLink Receive",
+    legacy: [ { template: "gpu.{index}.nvlinkRxBytes" } ]
+  }];
+
+  // DCGM exporter queries report these as ratios.
+  optional double sm_active_percent = 20 [(metric) = {
+    unit: "%",
+    display: "SM Active",
+    range_min: 0,
+    range_max: 100,
+    legacy: [
+      { template: "gpu.{index}.smActive" },
+      { source: "dcgm-exporter", template: "gpu.{index}.smActive", unit: "1" }
+    ]
+  }];
+  optional double sm_occupancy_percent = 21 [(metric) = {
+    unit: "%",
+    display: "SM Occupancy",
+    range_min: 0,
+    range_max: 100,
+    legacy: [
+      { template: "gpu.{index}.smOccupancy" },
+      { source: "dcgm-exporter", template: "gpu.{index}.smOccupancy", unit: "1" }
+    ]
+  }];
+  optional double dram_active_percent = 22 [(metric) = {
+    unit: "%",
+    display: "DRAM Active",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "gpu.{index}.dramActive" } ]
+  }];
+  optional double pipe_tensor_active_percent = 23 [(metric) = {
+    unit: "%",
+    display: "Tensor Pipe Active",
+    range_min: 0,
+    range_max: 100,
+    legacy: [
+      { template: "gpu.{index}.pipeTensorActive" },
+      { source: "dcgm-exporter", template: "gpu.{index}.pipeTensorActive", unit: "1" }
+    ]
+  }];
+  optional double pipe_tensor_hmma_active_percent = 24 [(metric) = {
+    unit: "%",
+    display: "Tensor HMMA Pipe Active",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "gpu.{index}.pipeTensorHmmaActive" } ]
+  }];
+  optional double pipe_fp64_active_percent = 25 [(metric) = {
+    unit: "%",
+    display: "FP64 Pipe Active",
+    range_min: 0,
+    range_max: 100,
+    legacy: [
+      { template: "gpu.{index}.pipeFp64Active" },
+      { source: "dcgm-exporter", template: "gpu.{index}.pipeFp64Active", unit: "1" }
+    ]
+  }];
+  optional double pipe_fp32_active_percent = 26 [(metric) = {
+    unit: "%",
+    display: "FP32 Pipe Active",
+    range_min: 0,
+    range_max: 100,
+    legacy: [
+      { template: "gpu.{index}.pipeFp32Active" },
+      { source: "dcgm-exporter", template: "gpu.{index}.pipeFp32Active", unit: "1" }
+    ]
+  }];
+  optional double pipe_fp16_active_percent = 27 [(metric) = {
+    unit: "%",
+    display: "FP16 Pipe Active",
+    range_min: 0,
+    range_max: 100,
+    legacy: [
+      { template: "gpu.{index}.pipeFp16Active" },
+      { source: "dcgm-exporter", template: "gpu.{index}.pipeFp16Active", unit: "1" }
+    ]
+  }];
+
+  // DCGM exporter queries only.
+  optional double memory_temperature_c = 30 [(metric) = {
+    unit: "Cel",
+    display: "Memory Temperature",
+    legacy: [ { template: "gpu.{index}.memoryTemp" } ]
+  }];
+  optional double max_operating_temperature_c = 31 [(metric) = {
+    unit: "Cel",
+    display: "Max Operating Temperature",
+    legacy: [ { template: "gpu.{index}.maxOpTemp" } ]
+  }];
+  optional double memory_max_operating_temperature_c = 32 [(metric) = {
+    unit: "Cel",
+    display: "Memory Max Operating Temperature",
+    legacy: [ { template: "gpu.{index}.memoryMaxOpTemp" } ]
+  }];
+  optional uint64 memory_free_bytes = 33 [(metric) = {
+    unit: "By",
+    display: "Memory Free",
+    legacy: [ { template: "gpu.{index}.memoryFree", unit: "MiBy" } ]
+  }];
+}
+
+// ROCm SMI.
+message AmdMetrics {
+  optional double memory_overdrive_percent = 1 [(metric) = {
+    unit: "%",
+    display: "Memory Overdrive",
+    legacy: [ { template: "gpu.{index}.memoryOverDrive" } ]
+  }];
+}
+
+// libtpu, per TPU device.
+message TpuMetrics {
+  optional double duty_cycle_percent = 1 [(metric) = {
+    unit: "%",
+    display: "Duty Cycle",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "tpu.{index}.dutyCycle" } ]
+  }];
+  optional double tensorcore_idle_duration_s = 2 [(metric) = {
+    unit: "s",
+    display: "TensorCore Idle Duration",
+    legacy: [ { template: "tpu.{index}.tensorcoreIdleDuration" } ]
+  }];
+  optional double runtime_hbm_utilization_percent = 3 [(metric) = {
+    unit: "%",
+    display: "HBM Utilization",
+    range_min: 0,
+    range_max: 100,
+    legacy: [ { template: "tpu.{index}.runtimeHbmUtilization" } ]
+  }];
+  optional double ici_link_health = 4 [(metric) = {
+    unit: "1",
+    display: "ICI Link Health",
+    legacy: [ { template: "tpu.{index}.iciLinkHealth" } ]
+  }];
+  optional double throttle_score = 5 [(metric) = {
+    unit: "1",
+    display: "Throttle Score",
+    legacy: [ { template: "tpu.{index}.throttleScore" } ]
+  }];
+}
+
+// neuron-monitor, per NeuronCore.
+message TrainiumMetrics {
+  optional uint64 memory_constants_bytes = 1 [(metric) = {
+    unit: "By",
+    display: "NeuronCore Constants Memory",
+    legacy: [ { template: "trn.{index}.neuroncore_memory_usage.constants" } ]
+  }];
+  optional uint64 memory_model_code_bytes = 2 [(metric) = {
+    unit: "By",
+    display: "NeuronCore Model Code Memory",
+    legacy: [ { template: "trn.{index}.neuroncore_memory_usage.model_code" } ]
+  }];
+  optional uint64 memory_model_shared_scratchpad_bytes = 3 [(metric) = {
+    unit: "By",
+    display: "NeuronCore Shared Scratchpad Memory",
+    legacy: [ { template: "trn.{index}.neuroncore_memory_usage.model_shared_scratchpad" } ]
+  }];
+  optional uint64 memory_runtime_bytes = 4 [(metric) = {
+    unit: "By",
+    display: "NeuronCore Runtime Memory",
+    legacy: [ { template: "trn.{index}.neuroncore_memory_usage.runtime_memory" } ]
+  }];
+  optional uint64 memory_tensors_bytes = 5 [(metric) = {
+    unit: "By",
+    display: "NeuronCore Tensors Memory",
+    legacy: [ { template: "trn.{index}.neuroncore_memory_usage.tensors" } ]
+  }];
+}
+
+// =============================================================================
+// Runtime metrics that are not per device
+// =============================================================================
+
+// libtpu distributions and queues on the host.
+message TpuRuntimeMetrics {
+  enum DistributionKind {
+    DISTRIBUTION_UNSPECIFIED = 0;
+    BUFFER_TRANSFER_LATENCY = 1;
+    INBOUND_BUFFER_TRANSFER_LATENCY = 2;
+    HOST_TO_DEVICE_TRANSFER_LATENCY = 3;
+    DEVICE_TO_HOST_TRANSFER_LATENCY = 4;
+    COLLECTIVE_E2E_LATENCY = 5;
+    HOST_COMPUTE_LATENCY = 6;
+    HLO_EXEC_TIMING = 7;
+    GRPC_TCP_MIN_RTT = 8;
+    GRPC_TCP_DELIVERY_RATE = 9;
+  }
+
+  // Latencies are in microseconds and the delivery rate in megabits per
+  // second. Legacy keys: tpu.<kind>[.<label>].<stat><unit>, such as
+  // tpu.hloExecTiming.program_main.p50Us.
+  message Distribution {
+    DistributionKind kind = 1;
+    // The program, buffer class or series. Empty for the libtpu SDK's flat
+    // distributions, whose legacy keys have no label segment.
+    string label = 2;
+    optional double mean = 3;
+    optional double p50 = 4;
+    optional double p90 = 5;
+    optional double p95 = 6;
+    optional double p99 = 7;
+    optional double p999 = 8;
+  }
+  repeated Distribution distributions = 1;
+
+  message QueueSize {
+    string label = 1;
+    optional double size = 2 [(metric) = {
+      unit: "1",
+      display: "HLO Queue Size",
+      legacy: [ { template: "tpu.hloQueueSize.{label}" } ]
+    }];
+  }
+  repeated QueueSize hlo_queue_sizes = 2;
+}
+
+// neuron-monitor memory on the host.
+message TrainiumHostMetrics {
+  optional uint64 host_memory_bytes = 1 [(metric) = {
+    unit: "By",
+    display: "Host Memory Used",
+    legacy: [ { template: "trn.host_total_memory_usage" } ]
+  }];
+  optional uint64 device_memory_bytes = 2 [(metric) = {
+    unit: "By",
+    display: "Neuron Device Memory Used",
+    legacy: [ { template: "trn.neuron_device_total_memory_usage" } ]
+  }];
+  optional uint64 host_memory_application_bytes = 3 [(metric) = {
+    unit: "By",
+    display: "Host Application Memory",
+    legacy: [ { template: "trn.host_memory_usage.application_memory" } ]
+  }];
+  optional uint64 host_memory_constants_bytes = 4 [(metric) = {
+    unit: "By",
+    display: "Host Constants Memory",
+    legacy: [ { template: "trn.host_memory_usage.constants" } ]
+  }];
+  optional uint64 host_memory_dma_buffers_bytes = 5 [(metric) = {
+    unit: "By",
+    display: "Host DMA Buffers Memory",
+    legacy: [ { template: "trn.host_memory_usage.dma_buffers" } ]
+  }];
+  optional uint64 host_memory_tensors_bytes = 6 [(metric) = {
+    unit: "By",
+    display: "Host Tensors Memory",
+    legacy: [ { template: "trn.host_memory_usage.tensors" } ]
+  }];
+}
+
+// =============================================================================
+// Metrics the schema does not model
+// =============================================================================
+
+// A gauge or counter scraped from an OpenMetrics endpoint
+// (x_stats_open_metrics_endpoints).
+message GenericMetric {
+  // The endpoint's name in x_stats_open_metrics_endpoints.
+  string source = 1;
+  // The metric family name.
+  string name = 2;
+  repeated MetricLabel labels = 3;
+  MetricInfo.Kind kind = 4;
+  optional double value = 5 [(metric) = {
+    legacy: [ { template: "openmetrics.{source}.{name}.{series}" } ]
+  }];
+  // The label set's position among the label sets of this metric in the
+  // order symon first saw them. The {series} in the legacy key.
+  uint32 series = 6;
+}
+
+message MetricLabel {
+  string key = 1;
+  string value = 2;
+}
