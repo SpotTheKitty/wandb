@@ -1524,6 +1524,13 @@ type AcceleratorMetrics struct {
 	PciBusId string `protobuf:"bytes,7,opt,name=pci_bus_id,json=pciBusId,proto3" json:"pci_bus_id,omitempty"`
 	// Product name, such as "NVIDIA H100 80GB HBM3".
 	Model string `protobuf:"bytes,8,opt,name=model,proto3" json:"model,omitempty"`
+	// For a partition of a physical device, such as a MIG instance: the uuid
+	// of the physical device, the partition's profile, such as "3g.40gb", and
+	// its share of the physical device, such as 3/7 of the compute slices.
+	// Partitions have no legacy keys.
+	ParentUuid string   `protobuf:"bytes,9,opt,name=parent_uuid,json=parentUuid,proto3" json:"parent_uuid,omitempty"`
+	Profile    string   `protobuf:"bytes,10,opt,name=profile,proto3" json:"profile,omitempty"`
+	Share      *float64 `protobuf:"fixed64,11,opt,name=share,proto3,oneof" json:"share,omitempty"`
 	// Fraction of time the compute units were busy, as each vendor defines it.
 	UtilizationPercent *float64 `protobuf:"fixed64,20,opt,name=utilization_percent,json=utilizationPercent,proto3,oneof" json:"utilization_percent,omitempty"`
 	// Fraction of time the memory controller was busy.
@@ -1636,6 +1643,27 @@ func (x *AcceleratorMetrics) GetModel() string {
 		return x.Model
 	}
 	return ""
+}
+
+func (x *AcceleratorMetrics) GetParentUuid() string {
+	if x != nil {
+		return x.ParentUuid
+	}
+	return ""
+}
+
+func (x *AcceleratorMetrics) GetProfile() string {
+	if x != nil {
+		return x.Profile
+	}
+	return ""
+}
+
+func (x *AcceleratorMetrics) GetShare() float64 {
+	if x != nil && x.Share != nil {
+		return *x.Share
+	}
+	return 0
 }
 
 func (x *AcceleratorMetrics) GetUtilizationPercent() float64 {
@@ -2843,7 +2871,7 @@ const file_wandb_proto_wandb_system_metrics_proto_rawDesc = "" +
 	"\x02By\x12\x11W&B Memory In Use\"\x1a\x1a\x12wandb.memory.rssMB\"\x04MiByH\x01R\brssBytes\x88\x01\x01B\x0e\n" +
 	"\f_cpu_percentB\f\n" +
 	"\n" +
-	"_rss_bytes\"\xa8\x14\n" +
+	"_rss_bytes\"\x88\x15\n" +
 	"\x12AcceleratorMetrics\x123\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1f.wandb_internal.AcceleratorTypeR\x04type\x12\x14\n" +
 	"\x05index\x18\x02 \x01(\rR\x05index\x12\x12\n" +
@@ -2853,37 +2881,43 @@ const file_wandb_proto_wandb_system_metrics_proto_rawDesc = "" +
 	"\abinding\x18\x06 \x01(\x0e2\x17.wandb_internal.BindingR\abinding\x12\x1c\n" +
 	"\n" +
 	"pci_bus_id\x18\a \x01(\tR\bpciBusId\x12\x14\n" +
-	"\x05model\x18\b \x01(\tR\x05model\x12\xee\x01\n" +
+	"\x05model\x18\b \x01(\tR\x05model\x12\x1f\n" +
+	"\vparent_uuid\x18\t \x01(\tR\n" +
+	"parentUuid\x12\x18\n" +
+	"\aprofile\x18\n" +
+	" \x01(\tR\aprofile\x12\x19\n" +
+	"\x05share\x18\v \x01(\x01H\x01R\x05share\x88\x01\x01\x12\xee\x01\n" +
 	"\x13utilization_percent\x18\x14 \x01(\x01B\xb7\x01ʲ\x1c\xb2\x01\n" +
-	"\x01%\x12\vUtilization\"\x13\b\x01\x1a\x0fgpu.{index}.gpu\"\x13\b\x02\x1a\x0fgpu.{index}.gpu\"\x13\b\x03\x1a\x0fgpu.{index}.gpu\"%\b\x05\x1a!tpu.{index}.tensorcoreUtilization\"&\b\x06\x1a\"trn.{index}.neuroncore_utilization(\x011\x00\x00\x00\x00\x00\x00\x00\x009\x00\x00\x00\x00\x00\x00Y@H\x01R\x12utilizationPercent\x88\x01\x01\x12\xb5\x01\n" +
+	"\x01%\x12\vUtilization\"\x13\b\x01\x1a\x0fgpu.{index}.gpu\"\x13\b\x02\x1a\x0fgpu.{index}.gpu\"\x13\b\x03\x1a\x0fgpu.{index}.gpu\"%\b\x05\x1a!tpu.{index}.tensorcoreUtilization\"&\b\x06\x1a\"trn.{index}.neuroncore_utilization(\x011\x00\x00\x00\x00\x00\x00\x00\x009\x00\x00\x00\x00\x00\x00Y@H\x02R\x12utilizationPercent\x88\x01\x01\x12\xb5\x01\n" +
 	"\x17memory_activity_percent\x18\x15 \x01(\x01Bxʲ\x1ct\n" +
-	"\x01%\x12\x1aMemory Controller Activity\"\x16\b\x01\x1a\x12gpu.{index}.memory\"'\b\x02\x1a#gpu.{index}.memoryReadWriteActivity(\x011\x00\x00\x00\x00\x00\x00\x00\x009\x00\x00\x00\x00\x00\x00Y@H\x02R\x15memoryActivityPercent\x88\x01\x01\x12\xc1\x01\n" +
+	"\x01%\x12\x1aMemory Controller Activity\"\x16\b\x01\x1a\x12gpu.{index}.memory\"'\b\x02\x1a#gpu.{index}.memoryReadWriteActivity(\x011\x00\x00\x00\x00\x00\x00\x00\x009\x00\x00\x00\x00\x00\x00Y@H\x03R\x15memoryActivityPercent\x88\x01\x01\x12\xc1\x01\n" +
 	"\x13memory_used_percent\x18\x16 \x01(\x01B\x8b\x01ʲ\x1c\x86\x01\n" +
-	"\x01%\x12\vMemory Used\"\x1f\b\x01\x1a\x1bgpu.{index}.memoryAllocated\"\x1f\b\x02\x1a\x1bgpu.{index}.memoryAllocated\"\x1e\b\x05\x1a\x1atpu.{index}.hbmMemoryUsage(\x011\x00\x00\x00\x00\x00\x00\x00\x009\x00\x00\x00\x00\x00\x00Y@H\x03R\x11memoryUsedPercent\x88\x01\x01\x12\xc3\x01\n" +
+	"\x01%\x12\vMemory Used\"\x1f\b\x01\x1a\x1bgpu.{index}.memoryAllocated\"\x1f\b\x02\x1a\x1bgpu.{index}.memoryAllocated\"\x1e\b\x05\x1a\x1atpu.{index}.hbmMemoryUsage(\x011\x00\x00\x00\x00\x00\x00\x00\x009\x00\x00\x00\x00\x00\x00Y@H\x04R\x11memoryUsedPercent\x88\x01\x01\x12\xc3\x01\n" +
 	"\x11memory_used_bytes\x18\x17 \x01(\x04B\x91\x01ʲ\x1c\x8c\x01\n" +
-	"\x02By\x12\vMemory Used\"$\b\x01\x1a gpu.{index}.memoryAllocatedBytes\"/\b\x01\x12\rdcgm-exporter\x1a\x16gpu.{index}.memoryUsed\"\x04MiBy\" \b\x05\x1a\x1ctpu.{index}.hbmCapacityUsage(\x01H\x04R\x0fmemoryUsedBytes\x88\x01\x01\x12\x9d\x01\n" +
+	"\x02By\x12\vMemory Used\"$\b\x01\x1a gpu.{index}.memoryAllocatedBytes\"/\b\x01\x12\rdcgm-exporter\x1a\x16gpu.{index}.memoryUsed\"\x04MiBy\" \b\x05\x1a\x1ctpu.{index}.hbmCapacityUsage(\x01H\x05R\x0fmemoryUsedBytes\x88\x01\x01\x12\x9d\x01\n" +
 	"\x12memory_total_bytes\x18\x18 \x01(\x04Bjʲ\x1cf\n" +
-	"\x02By\x12\fMemory Total\"0\b\x01\x12\rdcgm-exporter\x1a\x17gpu.{index}.memoryTotal\"\x04MiBy\" \b\x05\x1a\x1ctpu.{index}.hbmCapacityTotalH\x05R\x10memoryTotalBytes\x88\x01\x01\x12\x84\x01\n" +
+	"\x02By\x12\fMemory Total\"0\b\x01\x12\rdcgm-exporter\x1a\x17gpu.{index}.memoryTotal\"\x04MiBy\" \b\x05\x1a\x1ctpu.{index}.hbmCapacityTotalH\x06R\x10memoryTotalBytes\x88\x01\x01\x12\x84\x01\n" +
 	"\rtemperature_c\x18\x19 \x01(\x01BZʲ\x1cV\n" +
-	"\x03Cel\x12\vTemperature\"\x14\b\x01\x1a\x10gpu.{index}.temp\"\x14\b\x02\x1a\x10gpu.{index}.temp\"\x14\b\x03\x1a\x10gpu.{index}.temp(\x01H\x06R\ftemperatureC\x88\x01\x01\x12\x91\x01\n" +
+	"\x03Cel\x12\vTemperature\"\x14\b\x01\x1a\x10gpu.{index}.temp\"\x14\b\x02\x1a\x10gpu.{index}.temp\"\x14\b\x03\x1a\x10gpu.{index}.temp(\x01H\aR\ftemperatureC\x88\x01\x01\x12\x91\x01\n" +
 	"\apower_w\x18\x1a \x01(\x01Bsʲ\x1co\n" +
-	"\x01W\x12\x05Power\"\x1a\b\x01\x1a\x16gpu.{index}.powerWatts\"\x1a\b\x02\x1a\x16gpu.{index}.powerWatts\"\x1a\b\x03\x1a\x16gpu.{index}.powerWatts\"\r\b\x04\x1a\tane.power(\x01H\aR\x06powerW\x88\x01\x01\x12\x88\x01\n" +
+	"\x01W\x12\x05Power\"\x1a\b\x01\x1a\x16gpu.{index}.powerWatts\"\x1a\b\x02\x1a\x16gpu.{index}.powerWatts\"\x1a\b\x03\x1a\x16gpu.{index}.powerWatts\"\r\b\x04\x1a\tane.power(\x01H\bR\x06powerW\x88\x01\x01\x12\x88\x01\n" +
 	"\rpower_percent\x18\x1b \x01(\x01B^ʲ\x1cZ\n" +
-	"\x01%\x12\x05Power\"\x1c\b\x01\x1a\x18gpu.{index}.powerPercent\"\x1c\b\x02\x1a\x18gpu.{index}.powerPercent(\x011\x00\x00\x00\x00\x00\x00\x00\x009\x00\x00\x00\x00\x00\x00Y@H\bR\fpowerPercent\x88\x01\x01\x12q\n" +
+	"\x01%\x12\x05Power\"\x1c\b\x01\x1a\x18gpu.{index}.powerPercent\"\x1c\b\x02\x1a\x18gpu.{index}.powerPercent(\x011\x00\x00\x00\x00\x00\x00\x00\x009\x00\x00\x00\x00\x00\x00Y@H\tR\fpowerPercent\x88\x01\x01\x12q\n" +
 	"\rpower_limit_w\x18\x1c \x01(\x01BHʲ\x1cD\n" +
-	"\x01W\x12\x14Enforced Power Limit\"'\b\x01\x1a#gpu.{index}.enforcedPowerLimitWatts(\x01H\tR\vpowerLimitW\x88\x01\x01\x12H\n" +
+	"\x01W\x12\x14Enforced Power Limit\"'\b\x01\x1a#gpu.{index}.enforcedPowerLimitWatts(\x01H\n" +
+	"R\vpowerLimitW\x88\x01\x01\x12H\n" +
 	"\tclock_mhz\x18\x1d \x01(\x01B&ʲ\x1c\"\n" +
-	"\x03MHz\x12\x05Clock\"\x14\b\x03\x1a\x10gpu.{index}.freqH\n" +
-	"R\bclockMhz\x88\x01\x01\x12o\n" +
+	"\x03MHz\x12\x05Clock\"\x14\b\x03\x1a\x10gpu.{index}.freqH\vR\bclockMhz\x88\x01\x01\x12o\n" +
 	"\x11fan_speed_percent\x18\x1e \x01(\x01B>ʲ\x1c:\n" +
-	"\x01%\x12\tFan Speed\"\x18\b\x01\x1a\x14gpu.{index}.fanSpeed1\x00\x00\x00\x00\x00\x00\x00\x009\x00\x00\x00\x00\x00\x00Y@H\vR\x0ffanSpeedPercent\x88\x01\x01\x12\xaa\x01\n" +
+	"\x01%\x12\tFan Speed\"\x18\b\x01\x1a\x14gpu.{index}.fanSpeed1\x00\x00\x00\x00\x00\x00\x00\x009\x00\x00\x00\x00\x00\x00Y@H\fR\x0ffanSpeedPercent\x88\x01\x01\x12\xaa\x01\n" +
 	"\benergy_j\x18\x1f \x01(\x01B\x89\x01ʲ\x1c\x84\x01\n" +
-	"\x01J\x12\x06Energy\x18\x01\"\x1c\b\x01\x1a\x18gpu.{index}.energyJoules\"9\b\x01\x12\rdcgm-exporter\x1a\"gpu.{index}.totalEnergyConsumption\"\x02mJ\"\x1c\b\x02\x1a\x18gpu.{index}.energyJoulesH\fR\aenergyJ\x88\x01\x01\x127\n" +
+	"\x01J\x12\x06Energy\x18\x01\"\x1c\b\x01\x1a\x18gpu.{index}.energyJoules\"9\b\x01\x12\rdcgm-exporter\x1a\"gpu.{index}.totalEnergyConsumption\"\x02mJ\"\x1c\b\x02\x1a\x18gpu.{index}.energyJoulesH\rR\aenergyJ\x88\x01\x01\x127\n" +
 	"\x06nvidia\x18( \x01(\v2\x1d.wandb_internal.NvidiaMetricsH\x00R\x06nvidia\x12.\n" +
 	"\x03amd\x18) \x01(\v2\x1a.wandb_internal.AmdMetricsH\x00R\x03amd\x12.\n" +
 	"\x03tpu\x18* \x01(\v2\x1a.wandb_internal.TpuMetricsH\x00R\x03tpu\x12=\n" +
 	"\btrainium\x18+ \x01(\v2\x1f.wandb_internal.TrainiumMetricsH\x00R\btrainiumB\b\n" +
-	"\x06vendorB\x16\n" +
+	"\x06vendorB\b\n" +
+	"\x06_shareB\x16\n" +
 	"\x14_utilization_percentB\x1a\n" +
 	"\x18_memory_activity_percentB\x16\n" +
 	"\x14_memory_used_percentB\x14\n" +
